@@ -47,8 +47,3 @@ In Development
 Rohan Philip
 Electrical Engineering Student
 University of Texas at Arlington
-
-## Disclaimer
-This project is a low-voltage educational prototype
-and is not intended for actual utility protection
-or high-voltage applications.
