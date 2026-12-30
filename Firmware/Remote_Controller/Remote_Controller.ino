@@ -1,172 +1,162 @@
 #include <WiFi.h>
 #include <esp_now.h>
+#include <esp_wifi.h>
 
-// GPIO assignments
-const int loadLED = 13;
-const int transmitLED = 25;
-const int errorLED = 26;
+const int LED1 = 13;
+const int LED2 = 25;
+const int LED3 = 26;
 
-// Main ESP32 MAC address
-uint8_t mainAddress[] = {
+uint8_t mainMAC[] = {
   0x28, 0x05, 0xA5, 0x0B, 0x3D, 0x50
 };
 
-// Wireless status packet
-struct ZoneData {
-  uint8_t zone;
-  bool online;
+struct SystemPacket {
+  uint8_t sender;
+  uint8_t zone1;
+  uint8_t zone2;
 };
 
-// Wireless command packet
-struct CommandData {
-  uint8_t zone;
-  bool shutdown;
-};
+volatile bool zone1Isolated = false;
+volatile bool zone2Fault = false;
 
-// Remote controller states
-volatile bool zoneOnline = true;
-volatile bool commandReceived = false;
+volatile bool mainSeen = false;
+volatile unsigned long lastMain = 0;
 
-unsigned long lastTransmission = 0;
-unsigned long blinkStart = 0;
+unsigned long lastSend = 0;
+unsigned long lastPrint = 0;
 
-bool blinking = false;
 bool wirelessReady = false;
 
-// Receive commands from main controller
 void onReceive(const esp_now_recv_info_t *info,
-               const uint8_t *incomingData,
-               int len) {
+               const uint8_t *data, int len) {
 
-  if (memcmp(info->src_addr, mainAddress, 6) != 0)
-    return;
+  if (len != sizeof(SystemPacket)) return;
+  if (memcmp(info->src_addr, mainMAC, 6) != 0) return;
 
-  if (len != sizeof(CommandData))
-    return;
+  SystemPacket packet;
+  memcpy(&packet, data, sizeof(packet));
 
-  CommandData command;
-  memcpy(&command, incomingData, sizeof(command));
+  if (packet.sender != 3) return;
+  if (packet.zone1 > 1 || packet.zone2 > 1) return;
 
-  if (command.zone == 3) {
-    zoneOnline = !command.shutdown;
-    commandReceived = true;
-  }
-}
+  zone1Isolated = !packet.zone1;
+  zone2Fault = packet.zone2;
 
-// Transmit Zone 3 status
-void sendStatus() {
-
-  ZoneData data;
-  data.zone = 3;
-  data.online = zoneOnline;
-
-  esp_err_t result = esp_now_send(
-    mainAddress,
-    (uint8_t *)&data,
-    sizeof(data)
-  );
-
-  if (result == ESP_OK) {
-
-    digitalWrite(transmitLED, HIGH);
-    digitalWrite(errorLED, LOW);
-
-    blinkStart = millis();
-    blinking = true;
-
-    Serial.print("ZONE 3 STATUS QUEUED: ");
-    Serial.println(
-      zoneOnline ? "ONLINE" : "ISOLATED"
-    );
-
-  } else {
-
-    digitalWrite(errorLED, HIGH);
-    Serial.println("TRANSMISSION QUEUE ERROR");
-  }
+  lastMain = millis();
+  mainSeen = true;
 }
 
 void setup() {
 
   Serial.begin(115200);
 
-  // Configure GPIO pins
-  pinMode(loadLED, OUTPUT);
-  pinMode(transmitLED, OUTPUT);
-  pinMode(errorLED, OUTPUT);
+  pinMode(LED1, OUTPUT);
+  pinMode(LED2, OUTPUT);
+  pinMode(LED3, OUTPUT);
 
-  // Initial LED states
-  digitalWrite(loadLED, HIGH);
-  digitalWrite(transmitLED, LOW);
-  digitalWrite(errorLED, LOW);
+  digitalWrite(LED1, LOW);
+  digitalWrite(LED2, LOW);
+  digitalWrite(LED3, HIGH);
 
-  // Initialize Wi-Fi station mode
   WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+  WiFi.setSleep(false);
 
-  // Initialize ESP-NOW
+  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+
+  Serial.print("REMOTE MAC: ");
+  Serial.println(WiFi.macAddress());
+
   if (esp_now_init() != ESP_OK) {
-
-    digitalWrite(errorLED, HIGH);
     Serial.println("ESP-NOW FAILED");
     return;
   }
 
   esp_now_register_recv_cb(onReceive);
 
-  // Register main controller as wireless peer
-  esp_now_peer_info_t peerInfo = {};
+  esp_now_peer_info_t peer = {};
 
-  memcpy(peerInfo.peer_addr, mainAddress, 6);
+  memcpy(peer.peer_addr, mainMAC, 6);
 
-  peerInfo.channel = 0;
-  peerInfo.encrypt = false;
+  peer.channel = 1;
+  peer.ifidx = WIFI_IF_STA;
+  peer.encrypt = false;
 
-  if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+  wirelessReady = esp_now_add_peer(&peer) == ESP_OK;
 
-    digitalWrite(errorLED, HIGH);
-    Serial.println("PEER CONNECTION FAILED");
-    return;
-  }
-
-  wirelessReady = true;
-
-  Serial.println("ZONE 3 CONTROLLER READY");
+  Serial.println(wirelessReady ?
+                 "REMOTE CONTROLLER READY" :
+                 "PEER FAILED");
 }
 
 void loop() {
 
-  if (!wirelessReady)
-    return;
+  // SEND HEARTBEAT TO COM3
 
-  // Execute remote commands
-  if (commandReceived) {
+  if (wirelessReady &&
+      millis() - lastSend >= 500) {
 
-    commandReceived = false;
+    lastSend = millis();
 
-    digitalWrite(
-      loadLED,
-      zoneOnline ? HIGH : LOW
+    SystemPacket packet;
+
+    packet.sender = 4;
+    packet.zone1 = 0;
+    packet.zone2 = 0;
+
+    esp_err_t result = esp_now_send(
+      mainMAC,
+      (uint8_t *)&packet,
+      sizeof(packet)
     );
 
-    Serial.print("COMMAND EXECUTED: ");
-    Serial.println(
-      zoneOnline ? "RESTORED" : "ISOLATED"
-    );
-
-    sendStatus();
+    if (result != ESP_OK) {
+      Serial.print("SEND ERROR: ");
+      Serial.println(result);
+    }
   }
 
-  // Transmit periodic status packets
-  if (millis() - lastTransmission >= 1000) {
+  // CHECK CONNECTION
 
-    lastTransmission = millis();
-    sendStatus();
+  bool connected =
+    mainSeen &&
+    millis() - lastMain < 3500;
+
+  // CONTROL ALARM LEDS
+
+  if (connected) {
+
+    digitalWrite(LED1, zone1Isolated);
+    digitalWrite(LED2, zone2Fault);
+    digitalWrite(LED3, LOW);
+
+  } else {
+
+    digitalWrite(LED1, LOW);
+    digitalWrite(LED2, LOW);
+    digitalWrite(LED3, HIGH);
   }
 
-  // Reset transmission indicator
-  if (blinking && millis() - blinkStart >= 100) {
+  // SERIAL MONITOR
 
-    digitalWrite(transmitLED, LOW);
-    blinking = false;
+  if (millis() - lastPrint >= 1000) {
+
+    lastPrint = millis();
+
+    Serial.println("--------------------");
+
+    Serial.print("Connection: ");
+    Serial.println(connected ?
+                   "CONNECTED" : "LOST");
+
+    Serial.print("Zone 1: ");
+    Serial.println(!connected ? "UNKNOWN" :
+                   zone1Isolated ? "ISOLATED" : "ONLINE");
+
+    Serial.print("Zone 2: ");
+    Serial.println(!connected ? "UNKNOWN" :
+                   zone2Fault ? "FAULT" : "ONLINE");
   }
+
+  delay(20);
 }
